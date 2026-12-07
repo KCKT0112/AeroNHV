@@ -1,0 +1,22 @@
+[package]
+name = "aero-dsp"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "AeroDSP: Pure-Rust 48kHz/200Hz Harmonic-Noise Acoustic Preprocessor for AeroNHV Inference"
+
+[lib]
+name = "aero_dsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aero-dsp"
+path = "src/main.rs"
+
+[dependencies]
+aerosep = { git = "https://github.com/KCKT0112/AeroSep.git", tag = "v1.0.0" }
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+rayon = "1.10"
+realfft = "3.4"
+rustfft = "6.2"

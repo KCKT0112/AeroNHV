@@ -1,3 +1,5 @@
+pub use aero_dsp;
+
 pub mod dsp;
 pub mod format;
 pub mod npy;

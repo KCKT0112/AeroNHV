@@ -1,3 +1,4 @@
+use aero_dsp::{shift_final72_pitch, AeroDsp, DspOptions};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use nhv_infer::npy::read_npy_final72;
@@ -10,10 +11,10 @@ use std::time::Instant;
 #[command(
     name = "nhv-infer",
     version = "1.0.0",
-    about = "Standalone pure-Rust 48kHz/hop240 NHV-ConvNeXt vocoder inference CLI (zero external DLLs)"
+    about = "Standalone pure-Rust 48kHz/hop240 AeroNHV vocoder inference CLI (supports direct .wav via AeroDSP/AeroSep or [T, 72] .npy)"
 )]
 struct Cli {
-    /// Input [T, 72] float32 `.npy` file (or directory of `.npy` files for batch rendering)
+    /// Input `.wav` audio file or `[T, 72]` `.npy` feature file (or directory of `.wav` / `.npy` files)
     #[arg(short, long)]
     input: PathBuf,
 
@@ -21,15 +22,31 @@ struct Cli {
     #[arg(short, long)]
     output: PathBuf,
 
-    /// Path to slimmed `.nhvm` model file (auto-discovers `models/aeronhv_48k_q8.nhvm` or `fp16` if omitted)
+    /// Path to slimmed `.nhvm` vocoder model file (auto-discovers `models/aeronhv_48k_q8.nhvm` or `fp16` if omitted)
     #[arg(short, long)]
     model: Option<PathBuf>,
+
+    /// Path to AeroSep `.aspm` separator model file for `.wav` inputs (auto-discovers `models/aerosep_48k_q8.aspm` if omitted)
+    #[arg(long)]
+    sep_model: Option<PathBuf>,
+
+    /// Optional external 200Hz F0 `.npy` file (or directory of `<stem>.npy`) when `--input` is `.wav`
+    #[arg(long)]
+    f0: Option<PathBuf>,
+
+    /// Formant-preserving pitch transposition in semitones (e.g. -4.0 .. +6.0; works on both `.wav` and `.npy`)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pitch_shift: f32,
+
+    /// Optional path (or directory) to save extracted `[T, 72]` `.npy` features when `--input` is `.wav`
+    #[arg(long)]
+    save_features: Option<PathBuf>,
 
     /// Random seed for subband breath noise synthesis
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
-    /// Optional external [T*30, 8] float32 `.npy` noise file (for exact parity testing)
+    /// Optional external `[T*30, 8]` float32 `.npy` noise file (for exact parity testing)
     #[arg(long)]
     noise_npy: Option<PathBuf>,
 
@@ -70,26 +87,18 @@ struct Cli {
     threads: usize,
 }
 
-fn resolve_default_model(explicit: Option<PathBuf>) -> Result<PathBuf> {
+fn find_model_file(explicit: Option<PathBuf>, names: &[&str], label: &str, flag: &str) -> Result<PathBuf> {
     if let Some(p) = explicit {
         if p.is_file() {
             return Ok(p);
         }
-        bail!("Specified model file not found: {}", p.display());
+        bail!("Specified {} file not found: {}", label, p.display());
     }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let names = [
-        "aeronhv_48k_q8.nhvm",
-        "aeronhv_48k_fp16.nhvm",
-        "nhv_48k_q8.nhvm",
-        "nhv_48k_fp16.nhvm",
-        "vocoder_165k_q8.nhvm",
-        "vocoder_165k_fp16.nhvm",
-    ];
     let mut candidates = Vec::new();
     for n in names {
         candidates.push(PathBuf::from("models").join(n));
@@ -103,7 +112,32 @@ fn resolve_default_model(explicit: Option<PathBuf>) -> Result<PathBuf> {
             return Ok(c);
         }
     }
-    bail!("Could not auto-discover `.nhvm` model file; pass `--model <path/to/model.nhvm>`")
+    bail!("Could not auto-discover {}; place it in `./models/` or pass `{}`", label, flag)
+}
+
+fn resolve_default_vocoder(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    find_model_file(
+        explicit,
+        &[
+            "aeronhv_48k_q8.nhvm",
+            "aeronhv_48k_fp16.nhvm",
+            "nhv_48k_q8.nhvm",
+            "nhv_48k_fp16.nhvm",
+            "vocoder_165k_q8.nhvm",
+            "vocoder_165k_fp16.nhvm",
+        ],
+        "AeroNHV `.nhvm` model",
+        "--model <path/to/model.nhvm>",
+    )
+}
+
+fn resolve_default_separator(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    find_model_file(
+        explicit,
+        &["aerosep_48k_q8.aspm", "aerosep_48k_fp16.aspm"],
+        "AeroSep `.aspm` model (required for `.wav` preprocessing)",
+        "--sep-model <path/to/aerosep_48k_q8.aspm>",
+    )
 }
 
 fn read_flat_f32_npy(path: &Path) -> Result<Vec<f32>> {
@@ -132,8 +166,46 @@ fn save_wav(path: &Path, samples: &[f32], sr: u32, float32_wav: bool) -> Result<
     }
 }
 
-fn process_one(vocoder: &Vocoder, npy_path: &Path, out_wav: &Path, cli: &Cli, ext_noise: Option<&[f32]>) -> Result<()> {
-    let (frames, f72) = read_npy_final72(npy_path)?;
+fn is_wav_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|s| s.to_str())
+        .map_or(false, |e| e.eq_ignore_ascii_case("wav"))
+}
+
+fn process_one(
+    vocoder: &Vocoder,
+    dsp: Option<&AeroDsp>,
+    in_path: &Path,
+    out_wav: &Path,
+    f0_path: Option<&Path>,
+    feat_save_path: Option<&Path>,
+    cli: &Cli,
+    ext_noise: Option<&[f32]>,
+) -> Result<()> {
+    let t_dsp0 = Instant::now();
+    let (frames, f72, dsp_ms) = if is_wav_path(in_path) {
+        let dsp_eng = dsp.ok_or_else(|| anyhow::anyhow!("AeroDsp not initialized for WAV input"))?;
+        let ext_f0 = match f0_path {
+            Some(p) if p.is_file() => Some(aero_dsp::npy::read_npy_1d_f32(p)?),
+            _ => None,
+        };
+        let dsp_opts = DspOptions {
+            pitch_shift_semitones: cli.pitch_shift,
+            ..DspOptions::default()
+        };
+        let feat = dsp_eng.extract_wav_file(in_path, ext_f0.as_deref(), &dsp_opts)?;
+        if let Some(fp) = feat_save_path {
+            aero_dsp::npy::write_npy_final72(fp, feat.frames, &feat.final72)?;
+        }
+        (feat.frames, feat.final72, t_dsp0.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        let (frames, mut f72) = read_npy_final72(in_path)?;
+        if cli.pitch_shift.abs() >= 1.0e-5 {
+            shift_final72_pitch(&mut f72, frames, cli.pitch_shift);
+        }
+        (frames, f72, 0.0)
+    };
+
     let opts = SynthesisOptions {
         seed: cli.seed,
         loudness_db: cli.loudness_db,
@@ -147,7 +219,7 @@ fn process_one(vocoder: &Vocoder, npy_path: &Path, out_wav: &Path, cli: &Cli, ex
 
     let t0 = Instant::now();
     let res = vocoder.synthesize(&f72, frames, &opts)?;
-    let elapsed = t0.elapsed().as_secs_f64();
+    let voc_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let dur_sec = (res.waveform.len() as f64) / (res.sample_rate as f64);
 
     save_wav(out_wav, &res.waveform, res.sample_rate, cli.float32_wav)?;
@@ -158,14 +230,27 @@ fn process_one(vocoder: &Vocoder, npy_path: &Path, out_wav: &Path, cli: &Cli, ex
         save_wav(&parent.join(format!("{}_plane_b.wav", stem)), &res.plane_b, res.sample_rate, cli.float32_wav)?;
     }
 
-    println!(
-        "[nhv-infer] {} -> {} | {:.2}s audio rendered in {:.1} ms ({:.1}x real-time)",
-        npy_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        out_wav.display(),
-        dur_sec,
-        elapsed * 1000.0,
-        dur_sec / elapsed.max(1.0e-9),
-    );
+    if dsp_ms > 0.0 {
+        let tot_s = (dsp_ms + voc_ms) / 1000.0;
+        println!(
+            "[nhv-infer] {} -> {} | {:.2}s audio | preprocess={:.1} ms + vocoder={:.1} ms (total {:.1}x real-time)",
+            in_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+            out_wav.display(),
+            dur_sec,
+            dsp_ms,
+            voc_ms,
+            dur_sec / tot_s.max(1.0e-9),
+        );
+    } else {
+        println!(
+            "[nhv-infer] {} -> {} | {:.2}s audio rendered in {:.1} ms ({:.1}x real-time)",
+            in_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+            out_wav.display(),
+            dur_sec,
+            voc_ms,
+            dur_sec / (voc_ms / 1000.0).max(1.0e-9),
+        );
+    }
     Ok(())
 }
 
@@ -175,7 +260,7 @@ fn main() -> Result<()> {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(cli.threads).build_global();
     }
 
-    let model_path = resolve_default_model(cli.model.clone())?;
+    let model_path = resolve_default_vocoder(cli.model.clone())?;
     let t_load = Instant::now();
     let vocoder = Vocoder::load(&model_path)?;
     println!(
@@ -196,19 +281,71 @@ fn main() -> Result<()> {
         std::fs::create_dir_all(&cli.output)?;
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&cli.input)?
             .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("npy"))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .map_or(false, |e| e.eq_ignore_ascii_case("npy") || e.eq_ignore_ascii_case("wav"))
+            })
             .collect();
         entries.sort();
         if entries.is_empty() {
-            bail!("No .npy files found in directory {}", cli.input.display());
+            bail!("No .wav or .npy files found in directory {}", cli.input.display());
         }
+        let needs_dsp = entries.iter().any(|p| is_wav_path(p));
+        let dsp = if needs_dsp {
+            let sep_p = resolve_default_separator(cli.sep_model.clone())?;
+            let t_s = Instant::now();
+            let d = AeroDsp::with_separator(&sep_p)?;
+            println!(
+                "[nhv-infer] Loaded AeroDSP + AeroSep ({}) in {:.1} ms",
+                sep_p.display(),
+                t_s.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(d)
+        } else {
+            None
+        };
+
         for p in entries {
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("utt");
             let out_p = cli.output.join(format!("{}.wav", stem));
-            process_one(&vocoder, &p, &out_p, &cli, ext_noise.as_deref())?;
+            let f0_p = cli.f0.as_ref().map(|d| d.join(format!("{}.npy", stem)));
+            let feat_p = cli.save_features.as_ref().map(|d| d.join(format!("{}.npy", stem)));
+            process_one(
+                &vocoder,
+                dsp.as_ref(),
+                &p,
+                &out_p,
+                f0_p.as_deref(),
+                feat_p.as_deref(),
+                &cli,
+                ext_noise.as_deref(),
+            )?;
         }
     } else {
-        process_one(&vocoder, &cli.input, &cli.output, &cli, ext_noise.as_deref())?;
+        let dsp = if is_wav_path(&cli.input) {
+            let sep_p = resolve_default_separator(cli.sep_model.clone())?;
+            let t_s = Instant::now();
+            let d = AeroDsp::with_separator(&sep_p)?;
+            println!(
+                "[nhv-infer] Loaded AeroDSP + AeroSep ({}) in {:.1} ms",
+                sep_p.display(),
+                t_s.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(d)
+        } else {
+            None
+        };
+        process_one(
+            &vocoder,
+            dsp.as_ref(),
+            &cli.input,
+            &cli.output,
+            cli.f0.as_deref(),
+            cli.save_features.as_deref(),
+            &cli,
+            ext_noise.as_deref(),
+        )?;
     }
     Ok(())
 }

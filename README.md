@@ -20,7 +20,7 @@
 
 - **Plane A (Phase-Locked Glottal Harmonics)**: Driven by a band-limited impulse train / Liljencrants-Fant (**BLIT/LF**) physical glottal source (`f64` exact phase accumulation + 8192-point cubic-Lagrange wavetable) and subharmonic modulator, shaped by a 1024-point Linear Time-Variant (**LTV**) cepstral vocal-tract filter. Produces pitch-exact vibrato, falsetto, and chest resonance with **zero unvoiced noise leakage**.
 - **Plane B (Silky Subband Aspiration & Fricatives)**: Driven by an 8-band 65-tap Pseudo-QMF (**PQMF**) subband **AdaConvNeXt** core conditioned on glottal envelope and acoustic context, followed by a group-delay phase-regularized 1024-point LTV filter. Reconstructs transparent `0–24 kHz` full-band breath (`h`, `s`, `sh`, inter-phrase inhales) free of metallic phase buzz or circular wraparound artifacts.
-- **100% Pure-Rust Native Inference (`nhv-infer`)**: Zero Python, zero PyTorch, and zero `onnxruntime.dll` / C++ runtime dependencies. Compiles to a single standalone executable (`~2.2 MB`) with runtime **AVX2 + FMA** SIMD acceleration and **Rayon** multi-core parallelism (`10x–13.6x` real-time on desktop CPU).
+- **100% Pure-Rust Native Inference (`nhv-infer` + `aero-dsp`)**: Zero Python, zero PyTorch, and zero `onnxruntime.dll` / C++ runtime dependencies. Compiles to standalone executables (`~2.4 MB`) with runtime **AVX2 + FMA** SIMD acceleration and **Rayon** multi-core parallelism (`10x–13.6x` real-time vocoding; `10.4x` real-time `.wav -> [T, 72]` preprocessing via built-in `aero-dsp` + [**AeroSep**](https://github.com/KCKT0112/AeroSep), achieving `5.5x` real-time end-to-end `.wav -> .wav` on CPU).
 - **Continuous 6D Vocal Expression & Harsh/Growl Controls**: Real-time physical vocal-tract, glottal `Rd`, and ventricular subharmonic/fry reshaping (`--loudness-db`, `--tension`, `--breathiness`, `--voicing`, `--gender`, `--growl`) directly inside the source-filter domain without retraining.
 
 > **Note on Open-Source Scope**: This repository releases the **complete standalone Pure-Rust inference library, CLI, and weight-packing toolchain**. Pretrained weights (`ckpt` and `.nhvm` formats) are provided as separate release packages. Training pipelines are currently not included in this repository.
@@ -92,15 +92,29 @@ Requires Rust `1.75+` (`cargo`):
 ```bash
 git clone https://github.com/KCKT0112/AeroNHV.git
 cd AeroNHV
-cargo build --release
+cargo build --release --workspace
 ```
 
-This produces a single zero-dependency native executable at `target/release/nhv-infer` (`nhv-infer.exe` on Windows). Place `aeronhv_48k_q8.nhvm` (or `aeronhv_48k_fp16.nhvm`) inside `./models/`.
+This produces two zero-dependency native executables under `target/release/`:
+- **`nhv-infer`** (`nhv-infer.exe`): End-to-end 48 kHz vocoder CLI accepting **both direct `.wav` audio** (via built-in `aero-dsp` + [**AeroSep**](https://github.com/KCKT0112/AeroSep)) and pre-extracted `[T, 72]` `.npy` feature files.
+- **`aero-dsp`** (`aero-dsp.exe`): Standalone Pure-Rust `48 kHz / 200 Hz` acoustic feature preprocessor (`.wav -> [T, 72] .npy`).
+
+Place `aeronhv_48k_q8.nhvm` (and `aerosep_48k_q8.aspm` from [**AeroSep Releases**](https://github.com/KCKT0112/AeroSep/releases) when feeding raw `.wav` inputs) inside `./models/`.
 
 ### 4.2 Command-Line Inference
 
 ```bash
-# 1. Standard synthesis (auto-discovers models/aeronhv_48k_q8.nhvm)
+# 0. Direct end-to-end WAV resynthesis & expression editing (100% Pure Rust via aero-dsp + AeroSep)
+./target/release/nhv-infer \
+  --input vocal.wav \
+  --output out_resynth.wav \
+  --pitch-shift 2.0 \
+  --growl 0.65
+
+# Standalone [T, 72] feature extraction (.wav -> .npy, with optional external 200Hz --f0 vocal_f0.npy)
+./target/release/aero-dsp --input vocal.wav --output sample_final72.npy
+
+# 1. Standard synthesis from [T, 72] features (auto-discovers models/aeronhv_48k_q8.nhvm)
 ./target/release/nhv-infer --input sample_final72.npy --output out.wav
 
 # 2. Lossless FP16 synthesis + export isolated harmonic (plane_a) & breath (plane_b) tracks
@@ -132,19 +146,23 @@ This produces a single zero-dependency native executable at `target/release/nhv-
 ### 4.3 Embed as a Pure-Rust Crate
 
 ```rust
+use nhv_infer::aero_dsp::{AeroDsp, DspOptions};
 use nhv_infer::{SynthesisOptions, Vocoder};
 use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
+    let dsp = AeroDsp::with_separator(Path::new("models/aerosep_48k_q8.aspm"))?;
     let vocoder = Vocoder::load(Path::new("models/aeronhv_48k_q8.nhvm"))?;
-    let (frames, final72) = nhv_infer::npy::read_npy_final72(Path::new("utt_final72.npy"))?;
+
+    // Extract [T, 72] @ 200 Hz directly from any WAV file in pure Rust
+    let feat = dsp.extract_wav_file(Path::new("vocal.wav"), None, &DspOptions::default())?;
 
     let opts = SynthesisOptions {
         tension: 0.20,
         breathiness: 0.05,
         ..SynthesisOptions::default()
     };
-    let out = vocoder.synthesize(&final72, frames, &opts)?;
+    let out = vocoder.synthesize(&feat.final72, feat.frames, &opts)?;
     nhv_infer::wav::write_wav_pcm16(Path::new("utt.wav"), &out.waveform, out.sample_rate)?;
     Ok(())
 }

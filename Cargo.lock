@@ -3,8 +3,36 @@
 version = 4
 
 [[package]]
+name = "aero-dsp"
+version = "1.0.0"
+dependencies = [
+ "aerosep",
+ "anyhow",
+ "clap",
+ "rayon",
+ "realfft",
+ "rustfft",
+]
+
+[[package]]
 name = "aeronhv"
 version = "1.0.0"
+dependencies = [
+ "aero-dsp",
+ "anyhow",
+ "clap",
+ "hound",
+ "rayon",
+ "realfft",
+ "rustfft",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aerosep"
+version = "1.0.0"
+source = "git+https://github.com/KCKT0112/AeroSep.git?tag=v1.0.0#65f496c3086c8de4eba6d40af306ab3470ce192a"
 dependencies = [
  "anyhow",
  "clap",

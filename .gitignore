@@ -8,6 +8,7 @@
 
 # Pretrained weights & audio outputs (distributed separately via GitHub Releases)
 /models/*.nhvm
+/models/*.aspm
 /models/*.ckpt
 /models/*.onnx
 /models/*.pt
