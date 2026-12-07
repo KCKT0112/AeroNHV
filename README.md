@@ -21,7 +21,7 @@
 - **Plane A (Phase-Locked Glottal Harmonics)**: Driven by a band-limited impulse train / Liljencrants-Fant (**BLIT/LF**) physical glottal source (`f64` exact phase accumulation + 8192-point cubic-Lagrange wavetable) and subharmonic modulator, shaped by a 1024-point Linear Time-Variant (**LTV**) cepstral vocal-tract filter. Produces pitch-exact vibrato, falsetto, and chest resonance with **zero unvoiced noise leakage**.
 - **Plane B (Silky Subband Aspiration & Fricatives)**: Driven by an 8-band 65-tap Pseudo-QMF (**PQMF**) subband **AdaConvNeXt** core conditioned on glottal envelope and acoustic context, followed by a group-delay phase-regularized 1024-point LTV filter. Reconstructs transparent `0–24 kHz` full-band breath (`h`, `s`, `sh`, inter-phrase inhales) free of metallic phase buzz or circular wraparound artifacts.
 - **100% Pure-Rust Native Inference (`nhv-infer`)**: Zero Python, zero PyTorch, and zero `onnxruntime.dll` / C++ runtime dependencies. Compiles to a single standalone executable (`~2.2 MB`) with runtime **AVX2 + FMA** SIMD acceleration and **Rayon** multi-core parallelism (`10x–13.6x` real-time on desktop CPU).
-- **Continuous 5D Vocal Expression Controls**: Real-time physical vocal-tract & glottal reshaping (`--loudness-db`, `--tension`, `--breathiness`, `--voicing`, `--gender`) directly inside the LTV transfer domain without retraining.
+- **Continuous 6D Vocal Expression & Harsh/Growl Controls**: Real-time physical vocal-tract, glottal `Rd`, and ventricular subharmonic/fry reshaping (`--loudness-db`, `--tension`, `--breathiness`, `--voicing`, `--gender`, `--growl`) directly inside the source-filter domain without retraining.
 
 > **Note on Open-Source Scope**: This repository releases the **complete standalone Pure-Rust inference library, CLI, and weight-packing toolchain**. Pretrained weights (`ckpt` and `.nhvm` formats) are provided as separate release packages. Training pipelines are currently not included in this repository.
 
@@ -110,7 +110,7 @@ This produces a single zero-dependency native executable at `target/release/nhv-
   --output out_fp16.wav \
   --save-planes
 
-# 3. Real-time 5D vocal expression reshaping
+# 3. Real-time 6D vocal expression reshaping (including rock rasp / harsh fry scream via --growl)
 ./target/release/nhv-infer \
   --input sample_final72.npy \
   --output out_expressive.wav \
@@ -118,9 +118,14 @@ This produces a single zero-dependency native executable at `target/release/nhv-
   --tension 0.30 \
   --breathiness 0.15 \
   --voicing 1.0 \
-  --gender 0.10
+  --gender 0.10 \
+  --growl 0.0
 
-# 4. Batch directory rendering
+# 4. Rock grit / growl (0.35) or intense black-metal fry scream (1.0) — zero retraining needed
+./target/release/nhv-infer --input sample_final72.npy --output out_growl.wav --growl 0.70
+./target/release/nhv-infer --input sample_final72.npy --output out_scream.wav --growl 1.00
+
+# 5. Batch directory rendering
 ./target/release/nhv-infer --input ./features_dir --output ./rendered_wavs
 ```
 

@@ -6,9 +6,9 @@ pub mod wav;
 
 use anyhow::{bail, Result};
 use dsp::{
-    accumulate_phase_cycles, expand_conditioning_30x, BlitGlottalSource, HarmonicModulator,
-    InputRemap, LtvCepstralTransfer, LtvControlArrays, PqmfFilterbank8x65,
-    NHV_QUANTA_PER_FRAME, NHV_QUANTUM_WIDTH, NHV_SAMPLE_RATE,
+    accumulate_phase_cycles, apply_growl_glottal_excitation, apply_growl_pitch_and_rd,
+    expand_conditioning_30x, BlitGlottalSource, HarmonicModulator, InputRemap, LtvCepstralTransfer,
+    LtvControlArrays, PqmfFilterbank8x65, NHV_QUANTA_PER_FRAME, NHV_QUANTUM_WIDTH, NHV_SAMPLE_RATE,
 };
 use format::{ModelConfigMeta, NhvmArchive};
 use ops::{gelu, sigmoid, AdaConvNeXtBlock, Conv1dEmbed, ConvNeXtBlock, DepthwiseConv1d, LayerNorm, Linear};
@@ -23,6 +23,7 @@ pub struct SynthesisOptions<'a> {
     pub breathiness: f32,
     pub voicing: f32,
     pub gender: f32,
+    pub growl: f32,
     pub external_noise8: Option<&'a [f32]>,
 }
 
@@ -35,6 +36,7 @@ impl<'a> Default for SynthesisOptions<'a> {
             breathiness: 0.0,
             voicing: 1.0,
             gender: 0.0,
+            growl: 0.0,
             external_noise8: None,
         }
     }
@@ -403,8 +405,16 @@ impl Vocoder {
         }
 
         let rd_like = self.excitation.forward(&primary72, frames);
-        let phase_cycles = accumulate_phase_cycles(&f0_hz);
-        let lf240 = self.lf_source.synthesize(&f0_hz, &rd_like, &voiced, &phase_cycles);
+        let has_growl = opts.growl > 1.0e-5;
+        let (f0_synth, rd_synth) = if has_growl {
+            apply_growl_pitch_and_rd(&f0_hz, &rd_like, &voiced, opts.growl, opts.seed)
+        } else {
+            (f0_hz.clone(), rd_like.clone())
+        };
+        let phase_cycles = accumulate_phase_cycles(&f0_synth);
+        let lf240_base = self
+            .lf_source
+            .synthesize(&f0_synth, &rd_synth, &voiced, &phase_cycles);
 
         let backbone_hidden = self.backbone.forward(&primary72, frames);
 
@@ -422,12 +432,21 @@ impl Vocoder {
 
         let aspir_src240 = self
             .aspiration_core
-            .forward(&primary72, &backbone_hidden, &lf240, frames, noise_slice);
+            .forward(&primary72, &backbone_hidden, &lf240_base, frames, noise_slice);
         let harm_ctl10 = self.harmonic_head.forward(&backbone_hidden, frames);
-        let add_src240 = self.harmonic_mod.synthesize(&f0_hz, &phase_cycles, &harm_ctl10, &lf240);
+        let add_src240 = self
+            .harmonic_mod
+            .synthesize(&f0_synth, &phase_cycles, &harm_ctl10, &lf240_base);
         let (harm_ceps, aspir_ceps, add_ceps) = self.cepstrum_head.forward(&backbone_hidden, frames);
 
-        let is_neutral = opts.loudness_db.abs() < 1.0e-6
+        let lf240 = if has_growl {
+            apply_growl_glottal_excitation(&lf240_base, &f0_synth, &voiced, opts.growl, opts.seed)
+        } else {
+            lf240_base
+        };
+
+        let is_neutral = !has_growl
+            && opts.loudness_db.abs() < 1.0e-6
             && opts.tension.abs() < 1.0e-6
             && opts.breathiness.abs() < 1.0e-6
             && (opts.voicing - 1.0).abs() < 1.0e-6
@@ -443,22 +462,32 @@ impl Vocoder {
             }
             (pa, pb)
         } else {
-            let base = 10.0f32.powf(opts.loudness_db / 20.0 - 0.300 * opts.tension - 0.275 * opts.breathiness);
-            let aspiration = 10.0f32.powf(opts.loudness_db / 20.0 + 0.375 * opts.breathiness);
+            let g_eff = opts.growl.max(0.0) * 1.10;
+            let eff_tension = opts.tension + 0.55 * g_eff.min(1.2);
+            let eff_breath = opts.breathiness + 0.35 * g_eff.min(1.2);
+
+            let base = 10.0f32.powf(opts.loudness_db / 20.0 - 0.300 * eff_tension - 0.275 * eff_breath);
+            let aspiration = 10.0f32.powf(opts.loudness_db / 20.0 + 0.375 * eff_breath);
             let asp_ratio = (aspiration + 0.1) / (base + 0.1);
-            let harm_ctrl = -0.5 * opts.tension - opts.loudness_db / 120.0;
+            let harm_ctrl = -0.5 * eff_tension - opts.loudness_db / 120.0;
             let non_asp_scale = base * opts.voicing;
 
             let gn_vec = vec![opts.gender; frames];
             let hc_vec = vec![harm_ctrl; frames];
             let as_vec = vec![aspiration; frames];
             let ar_vec = vec![asp_ratio; frames];
+            let geq_vec: Vec<f32> = if has_growl {
+                voiced.iter().map(|&v| if v { g_eff } else { 0.0 }).collect()
+            } else {
+                Vec::new()
+            };
 
             let ctrl_harm = LtvControlArrays {
                 f0_raw: &f0_raw,
                 base_shape: &rd_like,
                 gender: &gn_vec,
                 harmonic_control: Some(&hc_vec),
+                growl_eq: if has_growl { Some(&geq_vec) } else { None },
                 aspiration_scale: None,
                 aspiration_ratio: None,
                 is_aspiration: false,
@@ -468,6 +497,7 @@ impl Vocoder {
                 base_shape: &rd_like,
                 gender: &gn_vec,
                 harmonic_control: None,
+                growl_eq: None,
                 aspiration_scale: Some(&as_vec),
                 aspiration_ratio: Some(&ar_vec),
                 is_aspiration: true,

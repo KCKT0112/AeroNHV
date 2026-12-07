@@ -53,6 +53,10 @@ struct Cli {
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     gender: f32,
 
+    /// Supraglottic growl / rock rasp / black-metal fry scream intensity (0.0 clean .. 0.4 rock grit .. 1.0 black scream)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    growl: f32,
+
     /// Also save isolated `<stem>_plane_a.wav` (harmonic) and `<stem>_plane_b.wav` (breath)
     #[arg(long, default_value_t = false)]
     save_planes: bool,
@@ -137,6 +141,7 @@ fn process_one(vocoder: &Vocoder, npy_path: &Path, out_wav: &Path, cli: &Cli, ex
         breathiness: cli.breathiness,
         voicing: cli.voicing,
         gender: cli.gender,
+        growl: cli.growl,
         external_noise8: ext_noise,
     };
 

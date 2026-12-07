@@ -477,6 +477,7 @@ pub struct LtvControlArrays<'a> {
     pub base_shape: &'a [f32],
     pub gender: &'a [f32],
     pub harmonic_control: Option<&'a [f32]>,
+    pub growl_eq: Option<&'a [f32]>,
     pub aspiration_scale: Option<&'a [f32]>,
     pub aspiration_ratio: Option<&'a [f32]>,
     pub is_aspiration: bool,
@@ -488,6 +489,7 @@ pub struct LtvCepstralTransfer {
     pub w_high: Vec<f32>,
     pub edge_fade_scaled: Vec<f32>, // incorporates 1.0 / 1024.0!
     pub freq_axis512: Vec<f32>,
+    pub growl_eq_unit: Vec<f32>,
 }
 
 impl LtvCepstralTransfer {
@@ -511,12 +513,24 @@ impl LtvCepstralTransfer {
             .map(|k| (k as f32) * ((NHV_SAMPLE_RATE as f32) / (LTV_FFT_SIZE as f32)))
             .collect();
 
+        let db_to_ln = 10.0f32.ln() / 20.0;
+        let growl_eq_unit: Vec<f32> = freq_axis512
+            .iter()
+            .map(|&freq| {
+                let low_cut_db = -6.5 / (1.0 + ((freq - 380.0) / 95.0).exp());
+                let log_ratio = (freq.max(50.0) / 3100.0).log2() / 0.85;
+                let epilarynx_db = 6.2 * (-0.5 * log_ratio * log_ratio).exp();
+                (low_cut_db + epilarynx_db) * db_to_ln
+            })
+            .collect();
+
         Self {
             hann480,
             w_low,
             w_high,
             edge_fade_scaled,
             freq_axis512,
+            growl_eq_unit,
         }
     }
 
@@ -653,23 +667,33 @@ impl LtvCepstralTransfer {
                             if let (Some(ar), Some(as_sc)) = (c.aspiration_ratio, c.aspiration_scale) {
                                 self.apply_aspiration_gain(&mut lm, ar[t], as_sc[t]);
                             }
-                        } else if let Some(hc_arr) = c.harmonic_control {
-                            let bs = c.base_shape[t];
-                            let hc = hc_arr[t];
-                            let target = if hc <= 0.0 {
-                                bs + (bs - 0.1) * hc
-                            } else {
-                                bs + (3.0 - bs) * hc
-                            };
-                            if (target - bs).abs() > 0.01 {
-                                let max_ord = ((self.freq_axis512[511] / f0_r).floor() * 100.0).max(100.0);
-                                for k in 0..512 {
-                                    harm_ord[k] = (self.freq_axis512[k] / f0_r * 100.0).clamp(100.0, max_ord);
+                        } else {
+                            if let Some(hc_arr) = c.harmonic_control {
+                                let bs = c.base_shape[t];
+                                let hc = hc_arr[t];
+                                let target = if hc <= 0.0 {
+                                    bs + (bs - 0.1) * hc
+                                } else {
+                                    bs + (3.0 - bs) * hc
+                                };
+                                if (target - bs).abs() > 0.01 {
+                                    let max_ord = ((self.freq_axis512[511] / f0_r).floor() * 100.0).max(100.0);
+                                    for k in 0..512 {
+                                        harm_ord[k] = (self.freq_axis512[k] / f0_r * 100.0).clamp(100.0, max_ord);
+                                    }
+                                    lf_src.timbre_profile_log_mag(target, &harm_ord, &mut prof_tgt);
+                                    lf_src.timbre_profile_log_mag(bs, &harm_ord, &mut prof_base);
+                                    for k in 0..512 {
+                                        lm[k] += prof_tgt[k] - prof_base[k];
+                                    }
                                 }
-                                lf_src.timbre_profile_log_mag(target, &harm_ord, &mut prof_tgt);
-                                lf_src.timbre_profile_log_mag(bs, &harm_ord, &mut prof_base);
-                                for k in 0..512 {
-                                    lm[k] += prof_tgt[k] - prof_base[k];
+                            }
+                            if let Some(geq_arr) = c.growl_eq {
+                                let gw = geq_arr[t].clamp(0.0, 1.35);
+                                if gw > 1.0e-4 {
+                                    for k in 0..512 {
+                                        lm[k] += gw * self.growl_eq_unit[k];
+                                    }
                                 }
                             }
                         }
@@ -724,4 +748,228 @@ impl LtvCepstralTransfer {
         }
         out
     }
+}
+
+#[derive(Clone, Copy)]
+enum BiquadMode {
+    BandPass,
+    HighPass,
+    LowPass,
+}
+
+fn biquad_process_in_place(x: &mut [f32], sr: f64, fc: f64, q: f64, mode: BiquadMode) {
+    let w0 = std::f64::consts::TAU * fc / sr;
+    let cos_w = w0.cos();
+    let sin_w = w0.sin();
+    let alpha = sin_w / (2.0 * q);
+    let (b0, b1, b2) = match mode {
+        BiquadMode::BandPass => (alpha, 0.0, -alpha),
+        BiquadMode::HighPass => (0.5 * (1.0 + cos_w), -(1.0 + cos_w), 0.5 * (1.0 + cos_w)),
+        BiquadMode::LowPass => (0.5 * (1.0 - cos_w), 1.0 - cos_w, 0.5 * (1.0 - cos_w)),
+    };
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cos_w / a0;
+    let a2 = (1.0 - alpha) / a0;
+    let (b0, b1, b2) = (b0 / a0, b1 / a0, b2 / a0);
+
+    let mut x1 = 0.0f64;
+    let mut x2 = 0.0f64;
+    let mut y1 = 0.0f64;
+    let mut y2 = 0.0f64;
+    for s in x.iter_mut() {
+        let xi = *s as f64;
+        let yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = xi;
+        y2 = y1;
+        y1 = yi;
+        *s = yi as f32;
+    }
+}
+
+struct FastRng(u64);
+
+impl FastRng {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[inline(always)]
+    fn next_f64_open01(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 11) as f64 + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn standard_normal_vec(&mut self, len: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let u1 = self.next_f64_open01();
+            let u2 = self.next_f64_open01();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let th = std::f64::consts::TAU * u2;
+            out.push((r * th.cos()) as f32);
+            if out.len() < len {
+                out.push((r * th.sin()) as f32);
+            }
+        }
+        out
+    }
+}
+
+fn bandpass_norm_noise(rng: &mut FastRng, n: usize, sr: f64, fc: f64, q: f64) -> Vec<f32> {
+    let warm = 2048usize;
+    let mut buf = rng.standard_normal_vec(n + warm);
+    biquad_process_in_place(&mut buf, sr, fc, q, BiquadMode::BandPass);
+    let tail = &buf[warm..];
+    let mean = tail.iter().map(|&v| v as f64).sum::<f64>() / (n.max(1) as f64);
+    let var = tail
+        .iter()
+        .map(|&v| {
+            let d = (v as f64) - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n.max(1) as f64);
+    let inv_std = (1.0 / var.sqrt().max(1.0e-8)) as f32;
+    tail.iter().map(|&v| v * inv_std).collect()
+}
+
+/// Apply supraglottic F0 flutter and pressed glottal closure `Rd` compression for harsh/growl phonation.
+pub fn apply_growl_pitch_and_rd(
+    f0_hz: &[f32],
+    rd_base: &[f32],
+    voiced: &[bool],
+    growl: f32,
+    seed: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let frames = f0_hz.len();
+    // Scale user [0.0 .. 1.0] so 1.0 reaches full black-metal fry scream (1.10 internal biomechanical drive)
+    let g = (growl.max(0.0)) * 1.10;
+    let mut rng = FastRng::new(seed.wrapping_add(77));
+    let fl_slow = bandpass_norm_noise(&mut rng, frames, 200.0, 52.0, 0.9);
+    let fl_fast = bandpass_norm_noise(&mut rng, frames, 200.0, 82.0, 1.2);
+
+    let jit_depth = 0.018 * g + 0.038 * (g - 0.35).max(0.0).powf(1.3);
+    let press = (0.88 * g).min(0.95);
+
+    let mut f0_mod = Vec::with_capacity(frames);
+    let mut rd_eff = Vec::with_capacity(frames);
+    for t in 0..frames {
+        if voiced[t] {
+            let jit = 0.65 * fl_slow[t] + 0.35 * fl_fast[t];
+            let mult = (1.0 + jit_depth * jit).clamp(0.75, 1.30);
+            f0_mod.push((f0_hz[t] * mult).max(20.0));
+        } else {
+            f0_mod.push(f0_hz[t]);
+        }
+        let r = rd_base[t] * (1.0 - press) + 0.11 * press;
+        rd_eff.push(r.clamp(0.10, 2.95));
+    }
+    (f0_mod, rd_eff)
+}
+
+/// Ventricular false-fold subharmonic bifurcation (`F0/2, F0/3, F0/4`) + creaky fry gating
+/// + glottal-spike-locked turbulent jet (`550..7500 Hz`) prior to LTV vocal-tract formant filtering.
+pub fn apply_growl_glottal_excitation(
+    lf240: &[f32],
+    f0_mod: &[f32],
+    voiced: &[bool],
+    growl: f32,
+    seed: u64,
+) -> Vec<f32> {
+    let frames = f0_mod.len();
+    let n_tot = frames * NHV_HOP_SIZE;
+    if n_tot == 0 || growl <= 1.0e-5 {
+        return lf240.to_vec();
+    }
+    let g = (growl.max(0.0)) * 1.10;
+    let mut rng = FastRng::new(seed.wrapping_add(19937));
+    let sr = NHV_SAMPLE_RATE as f64;
+
+    let w2 = bandpass_norm_noise(&mut rng, n_tot, sr, 15.0, 0.7);
+    let w3 = bandpass_norm_noise(&mut rng, n_tot, sr, 22.0, 0.7);
+    let fry_lo = bandpass_norm_noise(&mut rng, n_tot, sr, 68.0, 0.75);
+    let fry_hi = bandpass_norm_noise(&mut rng, n_tot, sr, 108.0, 0.90);
+
+    let warm = 2048usize;
+    let mut jet_buf = rng.standard_normal_vec(n_tot + warm);
+    biquad_process_in_place(&mut jet_buf, sr, 550.0, std::f64::consts::FRAC_1_SQRT_2, BiquadMode::HighPass);
+    biquad_process_in_place(&mut jet_buf, sr, 7500.0, std::f64::consts::FRAC_1_SQRT_2, BiquadMode::LowPass);
+    let jet_slice = &jet_buf[warm..];
+    let jet_var = jet_slice.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (n_tot as f64);
+    let jet_inv_std = (1.0 / jet_var.sqrt().max(1.0e-8)) as f32;
+
+    let mut creak_gate = vec![1.0f32; n_tot];
+    let mut ph_s = 0.0f64;
+    let tau_over_sr = std::f64::consts::TAU / sr;
+    let fry_floor = (0.35 - 0.55 * g).max(0.0);
+    let pow_exp = 1.0 + 0.55 * g;
+
+    for t in 0..frames {
+        let d_ph = (f0_mod[t] as f64) * tau_over_sr;
+        let base = t * NHV_HOP_SIZE;
+        for i in 0..NHV_HOP_SIZE {
+            let idx = base + i;
+            ph_s += d_ph;
+            let sw2 = (0.6 + 0.5 * w2[idx]).clamp(0.0, 1.5);
+            let sw3 = (0.5 + 0.6 * w3[idx]).clamp(0.0, 1.5);
+            let sub_wave = 0.55 * sw2 * ((0.5 * ph_s).cos() as f32)
+                + 0.38 * sw3 * (((1.0 / 3.0) * ph_s + 0.9).cos() as f32)
+                + 0.25 * sw2 * ((0.25 * ph_s + 2.1).cos() as f32);
+            let fry_lfo = 0.60 * fry_lo[idx] + 0.40 * fry_hi[idx];
+            let raw_gate = 1.0 + (0.85 * g) * sub_wave + (0.95 * g) * fry_lfo;
+            let cg = if raw_gate > 0.0 {
+                raw_gate.powf(pow_exp)
+            } else {
+                -0.15 * fry_floor
+            };
+            creak_gate[idx] = cg.clamp(-0.2, 3.2);
+        }
+    }
+
+    let mut out_src = lf240.to_vec();
+    let scream_curve = ((g - 0.25).max(0.0) / 0.75).powf(1.15);
+    let harm_w = (1.0 - 0.58 * scream_curve).max(0.22);
+    let turb_w = 0.35 * g + 1.15 * scream_curve;
+    let level_boost = 1.0 + 0.18 * g.min(1.2);
+
+    for t in 0..frames {
+        if !voiced[t] {
+            continue;
+        }
+        let s_a = t * NHV_HOP_SIZE;
+        let s_b = s_a + NHV_HOP_SIZE;
+        let orig_hop = &lf240[s_a..s_b];
+        let mut sq_orig = 0.0f32;
+        for &v in orig_hop {
+            sq_orig = v.mul_add(v, sq_orig);
+        }
+        let rms_orig = (sq_orig / (NHV_HOP_SIZE as f32)).sqrt() + 1.0e-8;
+        let inv_ref = 1.0 / (rms_orig * 1.4 + 1.0e-8);
+
+        let mut mixed_hop = [0.0f32; NHV_HOP_SIZE];
+        let mut sq_mix = 0.0f32;
+        for i in 0..NHV_HOP_SIZE {
+            let idx = s_a + i;
+            let cg = creak_gate[idx];
+            let h_mod = orig_hop[i] * cg;
+            let pulse_mask = (0.25 + 1.65 * h_mod.abs() * inv_ref).clamp(0.20, 3.5);
+            let jn = jet_slice[idx] * jet_inv_std;
+            let turb = jn * pulse_mask * cg.clamp(0.15, 2.5) * rms_orig;
+            let m = harm_w * h_mod + turb_w * turb;
+            mixed_hop[i] = m;
+            sq_mix = m.mul_add(m, sq_mix);
+        }
+        let rms_mix = (sq_mix / (NHV_HOP_SIZE as f32)).sqrt() + 1.0e-8;
+        let scale = (rms_orig / rms_mix) * level_boost;
+        let dst = &mut out_src[s_a..s_b];
+        for i in 0..NHV_HOP_SIZE {
+            dst[i] = mixed_hop[i] * scale;
+        }
+    }
+    out_src
 }
